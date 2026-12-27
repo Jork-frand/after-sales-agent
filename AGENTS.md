@@ -1,0 +1,55 @@
+# AGENTS.md
+
+## 项目
+
+山野装备跨境电商售后 Agent。当前为 Week 3 前端：Week 1 政策 RAG + Week 2 订单工具 / function calling / 写操作确认 + Streamlit 聊天页面。后续继续做 rerank、完整状态机和评测平台。
+
+## 技术约束
+
+- Python 3.12；FastAPI、Pydantic v2、httpx、rank-bm25、numpy、pytest。
+- 暂不使用 LangChain/LangGraph、Qdrant、Redis、PostgreSQL、微服务。
+- 中文分词使用 `app/rag/retrieve.py` 内置的 unigram+bigram 实现，不引入 jieba。
+- 默认本机 Ollama：`qwen2.5:7b-instruct-q4_K_M`（对话）+ `bge-m3`（embedding）。
+- 代码同时支持 OpenAI 兼容的 chat 与 embedding 接口；密钥只放 `.env`，不提交。
+- 测试禁止调用 Ollama 或真实 API；使用 fake client / fake embedder。
+
+## 命令
+
+```powershell
+# 全部测试（必须在声称完成前运行）
+.\.venv\Scripts\python.exe -m pytest -v
+
+# 启动 API
+.\.venv\Scripts\python.exe -m uvicorn app.api.main:app --reload --port 8000
+
+# 启动 Streamlit 前端（后端需同时运行）
+.\.venv\Scripts\python.exe -m streamlit run ui/streamlit_app.py --server.port 8501
+
+# 重建模拟订单/物流/工单数据库
+.\.venv\Scripts\python.exe scripts/seed_db.py
+
+# 30 条评测（默认 Ollama）
+.\.venv\Scripts\python.exe scripts/quick_eval.py --limit 30
+
+# 政策-only 回归
+.\.venv\Scripts\python.exe scripts/quick_eval.py --no-tools --limit 30
+```
+
+## 开发规则
+
+- 每次只改一个模块，先写接口和测试，再写实现。
+- 检索逻辑、工具循环、评测指标必须能逐行解释；UI/样板代码可以更多借助 AI。
+- 新功能必须有测试；测试不依赖网络。完成后跑全量 pytest 才能说完成。
+- 所有检索/回答请求都要写 trace（检索命中、分数、LLM 错误、token、延迟）。
+- 评测答案覆盖时先去掉 `[doc_id#章节]` 引用标记，避免引用文本中的词误算为已覆盖。
+- `create_ticket` 是写操作：普通 chat 中只能生成 `pending_action`，必须由用户确认或 `/agent/confirm` 才能写库。
+- 通用政策问题不要走订单工具；订单/物流/工单意图才走工具循环。不要把 `订单` 这种宽泛词单独当作强工具意图。
+- 订单工具必须验证订单号 + 邮箱后四位；不得在 trace/响应中泄露完整邮箱或其他订单信息。
+- 工具返回 error 时不能编造结果；写库失败不能回复“已创建”。
+- 不执行真实退款/支付，不接入真实用户数据。
+- 不在日志、trace、README 中写入 API key 或真实密钥。
+- 不盲目增加“大功能”；范围以设计文档的 Week 2–3 计划为准。
+- Git 已可用；提交前检查 staged 文件，确保没有 `.env`、`.venv`、`data/app.db`、`data/traces.jsonl` 或 `data/eval_reports/`。不要声称 push 成功，除非实际 push 成功。
+- 测试必须使用 `tmp_path` 中的 SQLite，不要写入真实的 `data/app.db`；不要用真实 Ollama 做 pytest。
+- 前端 `ui/` 只通过 `ui/api_client.py` 调后端；不要在页面里直接写数据库。UI 测试用 `streamlit.testing.v1.AppTest` + 注入 fake `_api_client`，禁止用真实 Ollama。
+- 待确认操作的确认/取消按钮只能调 `/agent/confirm`；不得在 UI 里直接调用 `create_ticket` 工具。
