@@ -2,7 +2,7 @@
 
 ## 项目
 
-山野装备跨境电商售后 Agent。当前为 Week 3 前端：Week 1 政策 RAG + Week 2 订单工具 / function calling / 写操作确认 + Streamlit 聊天页面。后续继续做 rerank、完整状态机和评测平台。
+山野装备跨境电商售后 Agent。当前为 Week 4：Week 1 政策 RAG + Week 2 订单工具 / function calling / 写操作确认 + Week 3 Streamlit 聊天页面 + Week 4 可选 LLM listwise rerank 实验（默认关闭）。后续继续做完整状态机、rerank 优化和评测平台。
 
 ## 技术约束
 
@@ -12,6 +12,7 @@
 - 默认本机 Ollama：`qwen2.5:7b-instruct-q4_K_M`（对话）+ `bge-m3`（embedding）。
 - 代码同时支持 OpenAI 兼容的 chat 与 embedding 接口；密钥只放 `.env`，不提交。
 - 测试禁止调用 Ollama 或真实 API；使用 fake client / fake embedder。
+- rerank 使用现有 chat client，不引入 torch/cross-encoder；默认 `ENABLE_RERANK=false`，仅作为实验开关。
 
 ## 命令
 
@@ -33,6 +34,9 @@
 
 # 政策-only 回归
 .\.venv\Scripts\python.exe scripts/quick_eval.py --no-tools --limit 30
+
+# 政策-only + rerank A/B
+.\.venv\Scripts\python.exe scripts/quick_eval.py --no-tools --limit 30 --rerank
 ```
 
 ## 开发规则
@@ -41,6 +45,8 @@
 - 检索逻辑、工具循环、评测指标必须能逐行解释；UI/样板代码可以更多借助 AI。
 - 新功能必须有测试；测试不依赖网络。完成后跑全量 pytest 才能说完成。
 - 所有检索/回答请求都要写 trace（检索命中、分数、LLM 错误、token、延迟）。
+- rerank 只在证据门通过后触发；rerank 的解析失败、空输出或调用异常必须退回 RRF 顺序并记录 `used=false`/`error`，不能让整个请求失败。
+- rerank token 和延迟单独写入 `retrieval.rerank`；不要把它们混入回答模型的 token，避免重复统计。评测结论要看最终政策点覆盖，不能只看 top-1。
 - 评测答案覆盖时先去掉 `[doc_id#章节]` 引用标记，避免引用文本中的词误算为已覆盖。
 - `create_ticket` 是写操作：普通 chat 中只能生成 `pending_action`，必须由用户确认或 `/agent/confirm` 才能写库。
 - 通用政策问题不要走订单工具；订单/物流/工单意图才走工具循环。不要把 `订单` 这种宽泛词单独当作强工具意图。
@@ -48,8 +54,9 @@
 - 工具返回 error 时不能编造结果；写库失败不能回复“已创建”。
 - 不执行真实退款/支付，不接入真实用户数据。
 - 不在日志、trace、README 中写入 API key 或真实密钥。
-- 不盲目增加“大功能”；范围以设计文档的 Week 2–3 计划为准。
+- 不盲目增加“大功能”；范围以设计文档和当前周计划为准。
 - Git 已可用；提交前检查 staged 文件，确保没有 `.env`、`.venv`、`data/app.db`、`data/traces.jsonl` 或 `data/eval_reports/`。不要声称 push 成功，除非实际 push 成功。
 - 测试必须使用 `tmp_path` 中的 SQLite，不要写入真实的 `data/app.db`；不要用真实 Ollama 做 pytest。
 - 前端 `ui/` 只通过 `ui/api_client.py` 调后端；不要在页面里直接写数据库。UI 测试用 `streamlit.testing.v1.AppTest` + 注入 fake `_api_client`，禁止用真实 Ollama。
 - 待确认操作的确认/取消按钮只能调 `/agent/confirm`；不得在 UI 里直接调用 `create_ticket` 工具。
+- rerank 的 prompt、解析和 fallback 用 fake chat client 离线测试；不要在 pytest 里调用真实 Ollama。

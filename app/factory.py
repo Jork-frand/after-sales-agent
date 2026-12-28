@@ -9,6 +9,7 @@ from app.db import Database
 from app.llm import ChatClient, build_chat_client
 from app.rag.embed import OllamaEmbeddingClient, OpenAIEmbeddingClient
 from app.rag.ingest import load_chunks
+from app.rag.rerank import LLMReranker
 from app.rag.retrieve import Retriever
 from app.tools import ToolRegistry, build_tool_registry
 from app.trace import TraceStore
@@ -59,6 +60,15 @@ def build_agent(settings: Settings) -> AgentBundle:
         except Exception as exc:  # noqa: BLE001 - degraded retrieval is better than no app
             logger.warning("Dense embedding client unavailable: %s", exc)
 
+    chat_client: ChatClient | None = build_chat_client(settings)
+    reranker = None
+    if settings.enable_rerank and chat_client is not None:
+        reranker = LLMReranker(
+            chat_client,
+            max_candidates=settings.rerank_top_n,
+            max_chars=settings.rerank_max_chars,
+        )
+
     retriever = Retriever(
         chunks=chunks,
         embedder=embedder,
@@ -67,8 +77,9 @@ def build_agent(settings: Settings) -> AgentBundle:
         dense_top_k=settings.dense_top_k,
         rrf_k=settings.rrf_k,
         dense_min_similarity=settings.dense_min_similarity,
+        reranker=reranker,
+        rerank_top_n=settings.rerank_top_n,
     )
-    chat_client: ChatClient | None = build_chat_client(settings)
     trace_store = TraceStore(settings.trace_path)
     agent = AfterSalesAgent(
         retriever=retriever,

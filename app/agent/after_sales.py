@@ -558,6 +558,7 @@ class AfterSalesAgent(BaselineAgent):
             "query_tokens": result.query_tokens,
             "insufficient_evidence": result.insufficient_evidence,
             "top_dense_score": result.top_dense_score,
+            "rerank": result.rerank,
             "hits": [
                 {
                     "chunk_id": hit.chunk.chunk_id,

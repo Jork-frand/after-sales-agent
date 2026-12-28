@@ -61,6 +61,7 @@ class RetrievalResult:
     insufficient_evidence: bool = False
     top_dense_score: float | None = None
     query_tokens: list[str] = field(default_factory=list)
+    rerank: dict | None = None
 
 
 class BM25Index:
@@ -116,6 +117,8 @@ class Retriever:
         rrf_k: int = 60,
         dense_min_similarity: float = 0.35,
         lexical_min_overlap: float = 0.2,
+        reranker=None,
+        rerank_top_n: int = 8,
     ) -> None:
         self.chunks = chunks
         self.bm25_top_k = bm25_top_k
@@ -123,6 +126,8 @@ class Retriever:
         self.rrf_k = rrf_k
         self.dense_min_similarity = dense_min_similarity
         self.lexical_min_overlap = lexical_min_overlap
+        self.reranker = reranker
+        self.rerank_top_n = rerank_top_n
         self.bm25 = BM25Index(chunks)
         self.dense: DenseIndex | None = None
         self.dense_error: str | None = None
@@ -183,18 +188,74 @@ class Retriever:
                 -(bm25_scores.get(item[0], 0.0)),
             ),
         )
-        hits = [
+        ordered_hits = [
             SearchHit(
                 chunk=self.chunks[index],
                 score=float(score),
                 bm25_score=bm25_scores.get(index),
                 dense_score=dense_scores.get(index),
             )
-            for index, score in ordered[:top_k]
+            for index, score in ordered
         ]
+
+        rerank_info: dict | None = None
+        if self.reranker is not None and len(ordered_hits) > 1 and not insufficient:
+            candidate_hits = ordered_hits[: self.rerank_top_n]
+            candidates = [
+                {
+                    "title": hit.chunk.title,
+                    "section": hit.chunk.section,
+                    "text": hit.chunk.text,
+                }
+                for hit in candidate_hits
+            ]
+            try:
+                outcome = self.reranker.rerank(query, candidates)
+                order = [
+                    int(index)
+                    for index in (getattr(outcome, "order", None) or [])
+                    if isinstance(index, int)
+                    and 0 <= index < len(candidate_hits)
+                ]
+                deduped: list[int] = []
+                for index in order:
+                    if index not in deduped:
+                        deduped.append(index)
+                deduped.extend(
+                    index for index in range(len(candidate_hits)) if index not in deduped
+                )
+                used = bool(getattr(outcome, "used", False)) and bool(deduped)
+                rerank_info = {
+                    "used": used,
+                    "error": getattr(outcome, "error", None),
+                    "latency_ms": float(getattr(outcome, "latency_ms", 0.0) or 0.0),
+                    "prompt_tokens": int(getattr(outcome, "prompt_tokens", 0) or 0),
+                    "completion_tokens": int(
+                        getattr(outcome, "completion_tokens", 0) or 0
+                    ),
+                    "candidate_count": len(candidate_hits),
+                    "order": deduped,
+                }
+                if used:
+                    reordered = [candidate_hits[index] for index in deduped]
+                    ordered_hits = reordered + ordered_hits[len(candidate_hits) :]
+            except Exception as exc:  # noqa: BLE001 - rerank failure must be non-fatal
+                rerank_info = {
+                    "used": False,
+                    "error": f"{type(exc).__name__}: {exc}",
+                    "latency_ms": 0.0,
+                    "prompt_tokens": 0,
+                    "completion_tokens": 0,
+                    "candidate_count": len(candidate_hits),
+                    "order": list(range(len(candidate_hits))),
+                }
+                logger.warning("Rerank failed, keeping RRF order: %s", rerank_info["error"])
+
+        hits = ordered_hits[:top_k]
         return RetrievalResult(
             hits=hits,
             insufficient_evidence=insufficient,
             top_dense_score=top_dense_score,
             query_tokens=query_tokens,
+            rerank=rerank_info,
         )

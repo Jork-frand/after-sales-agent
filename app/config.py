@@ -38,6 +38,9 @@ class Settings(BaseSettings):
 
     enable_tools: bool = True
     max_tool_steps: int = 4
+    enable_rerank: bool = False
+    rerank_top_n: int = 8
+    rerank_max_chars: int = 320
 
     demo_today: date = date(2026, 12, 26)
     data_dir: Path = BASE_DIR / "data"

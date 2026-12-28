@@ -1,6 +1,6 @@
 # 山野装备跨境售后 Agent
 
-一个面向跨境电商售后场景的 RAG / Agent 项目。当前进度是 **Week 3 前端**：在 Week 1 政策 RAG、Week 2 订单工具 / Function Calling 的基础上，接入 Streamlit 聊天页面：引用、工具调用 trace、完整 Trace 和写操作确认按钮。
+一个面向跨境电商售后场景的 RAG / Agent 项目。当前进度是 **Week 4 rerank 实验**：在 Week 1 政策 RAG、Week 2 订单工具 / Function Calling、Week 3 Streamlit 前端的基线上，增加可选的本地 LLM listwise rerank，并完成 30 条政策开发集的 A/B。实验显示 top-1 提升，但政策点覆盖和延迟出现权衡，因此 rerank 默认关闭。
 
 > 数据均为模拟（虚构品牌“山野装备”、虚构订单与政策文档），仅用于学习与作品集演示。
 
@@ -14,7 +14,7 @@
 - FastAPI：`/health`、`/agent/chat`、`/traces/{trace_id}`；回答带引用、拒答、会话历史、JSONL trace。
 - 30 条开发集 + `scripts/quick_eval.py`；测试使用 fake LLM / fake embedder，不依赖 Ollama。
 
-### Week 2（本次完成）
+### Week 2（已完成）
 
 - SQLite 模拟数据：**200** 条订单、**173** 条物流记录、工单表；包含普通、质量问题、7/15 天边界、特卖、定制、卫生用品、未签收、已取消等场景。
 - 4 个工具，全部有 Pydantic 参数校验与结构化错误：
@@ -33,18 +33,28 @@
 - 工具结果与 LLM 调用汇总写入 trace：`llm.calls`、`tool_calls`、`pending_action`、token、延迟。
 - Week 2 完成时测试：48 passed。
 
-### Week 3 前端（本次完成）
+### Week 3 前端（已完成）
 
 - 新增 `ui/streamlit_app.py` 聊天页和 `ui/api_client.py` 后端客户端；后端默认 `http://127.0.0.1:8000`，可在侧边栏修改 API 地址。
 - 对话页面：用户/助手气泡、回答正文、引用来源展开、工具调用展开（参数、状态、结果）、完整 Trace JSON 展开。
 - 写操作确认：有 `pending_action` 时显示“确认创建 / 取消”按钮，点击调用 `POST /agent/confirm`；取消不会写库。
 - 侧边栏显示后端健康状态（订单数、工具数）、当前会话 ID，并提供“新对话”按钮。
 - 错误处理：后端未启动、请求失败、确认失败时在页面显示可读错误，不会静默失败。
-- 测试：**59 passed**（原 48 + API client 6 + Streamlit AppTest 5）。
+- Week 3 完成时测试：**59 passed**（原 48 + API client 6 + Streamlit AppTest 5）。
+
+### Week 4 rerank 实验（本次完成）
+
+- 新增本地 **LLM listwise reranker**：对 RRF 融合后的 top-8 候选按相关性排序，再取 top-5；候选来自 25 篇政策文档，rerank 只在证据门通过后触发。
+- 使用现有 Ollama `qwen2.5:7b-instruct-q4_K_M` 返回 JSON 排序；解析失败、空响应或调用异常时自动回退 RRF，并记录错误，不让请求崩溃。
+- trace 新增 `retrieval.rerank`：`used`、`error`、耗时、token、候选数和排序结果。
+- A/B（30 条，`--no-tools`，题目和 gold 未改）：top-1 **0.72 → 0.84**，hit@5 保持 1.00，拒答率保持 0.80；政策点全覆盖 **0.92 → 0.88**（rerank 重复运行 0.80），首轮平均延迟 **2615 ms → 3778 ms**。
+- 基线重复 3 次、rerank 重复 2 次：top-1 分别稳定在 0.72 / 0.84，但 rerank 的政策点覆盖没有超过基线。详细分析、逐 case 结果和局限见 [Week 4 rerank 实验](docs/week4-rerank.md)。
+- 结论：保留实现和开关，但 **默认 `ENABLE_RERANK=false`**。这是为了避免只用 top-1 一个代理指标替代最终回答质量。
+- 测试：**67 passed**（原 59 + rerank 8）。
 
 ### 尚未完成
 
-- rerank（top-1 仍为 0.72）。
+- 更进一步的重排优化（cross-encoder、仅在不确定时触发、holdout 验证）；当前 LLM rerank 已实现但默认关闭。
 - 完整状态机（缺订单号/缺邮箱后四位/身份验证失败等状态目前主要依赖 prompt 与工具校验）。
 - 正式 120 条评测集、holdout、引用支持度 judge。
 - 项目二 Agent EvalOps。
@@ -57,7 +67,7 @@ Streamlit 聊天页（8501，httpx） / Swagger
 FastAPI  /agent/chat、/agent/confirm、/traces/{trace_id}、/health
     ↓
 AfterSalesAgent
-    ├── 通用政策意图 → BaselineAgent（政策 RAG + 引用 + 拒答）
+    ├── 通用政策意图 → BaselineAgent（政策 RAG + 可选 rerank + 引用 + 拒答）
     └── 具体订单/工单意图 → 工具循环（最多 4 步）
           ├── get_order / get_shipment / check_return_eligibility
           ├── create_ticket → PendingAction → 用户确认 → 写入
@@ -88,6 +98,7 @@ after-sales-agent/
       embed.py              embedding 客户端
       ingest.py             政策文档切块
       retrieve.py           BM25 + dense + RRF + 证据门
+      rerank.py             可选 LLM listwise reranker（解析、fallback、trace 元数据）
     api/main.py             FastAPI 接口
   ui/
     api_client.py           httpx 后端客户端（health/chat/confirm/trace）
@@ -102,13 +113,14 @@ after-sales-agent/
     generate_docs.py
     generate_evalset.py
     seed_db.py              初始化/重建 SQLite 模拟数据
-    quick_eval.py           批量评测（支持 --no-tools）
+    quick_eval.py           批量评测（支持 --no-tools / --rerank）
   tests/                    pytest 测试
   docs/
-    learning.md             Week 1–3 学习问题
+    learning.md             Week 1–4 学习问题
     week1-eval-summary.md   Week 1 评测与失败分析（含 2026-12-26 口径修正）
     week2-summary.md        Week 2 实现、真实 smoke 与指标
     week3-frontend.md       Week 3 前端实现与联调记录
+    week4-rerank.md         Week 4 rerank 方法、A/B、失败案例与结论
   .env.example
   requirements.txt
   README.md
@@ -227,7 +239,7 @@ cd D:\AI\deepseek\AI应用开发工程师项目\after-sales-agent
 .\.venv\Scripts\python.exe -m pytest -v
 ```
 
-当前结果：**59 passed**。测试不调用 Ollama 或外部 API；Streamlit 页面用 `streamlit.testing.v1.AppTest` 和注入的 fake client 测试，真实后端只用于手动 smoke。
+当前结果：**67 passed**。测试不调用 Ollama 或外部 API；rerank 用 fake chat client 测试，Streamlit 页面用 `streamlit.testing.v1.AppTest` 和注入的 fake client 测试，真实后端只用于手动 smoke。
 
 ## 评测
 
@@ -237,9 +249,12 @@ cd D:\AI\deepseek\AI应用开发工程师项目\after-sales-agent
 
 # 政策-only 回归（关闭工具，对比 Week 1）
 .\.venv\Scripts\python.exe scripts/quick_eval.py --limit 30 --no-tools
+
+# rerank A/B（默认关闭，只在本次命令开启）
+.\.venv\Scripts\python.exe scripts/quick_eval.py --limit 30 --no-tools --rerank
 ```
 
-### 30 条政策开发集（2026-12-26 当前口径）
+### 30 条政策开发集：Week 1–3 基线（2026-12-26）
 
 | 配置 | 检索 hit@5 | 检索 top-1 | 政策点全覆盖 | 拒答率 | 平均延迟 |
 |---|---|---|---|---|---|
@@ -250,7 +265,21 @@ cd D:\AI\deepseek\AI应用开发工程师项目\after-sales-agent
 - 政策点仍然是 0.92：`ret-006`（退货地址没有写“中国境内”）和 `ret-014`（关税回答漏了默认 DDP）两个失败。
 - 拒答率按 `response.insufficient_evidence` 口径是 **0.80（4/5）**：`ref-002`（订单 ORD-9999 发货时间）不是硬拒答，而是带引用的部分回答并提示用户查询订单详情/联系客服；此前按“答案中出现无法确认”关键字计数会虚高为 1.00，现已修正。详见 [Week 1 评测与失败分析](docs/week1-eval-summary.md)。
 - 这是 30 条开发集，不是 holdout；不要把这些数字当作最终简历指标。
-- top-1 仍为 0.72，rerank 是下一步最直接的优化。
+- 此时 top-1 为 0.72；rerank A/B 见下一节。
+
+### Week 4 rerank A/B（2026-12-28）
+
+| 配置 | 检索 hit@5 | 检索 top-1 | 政策点全覆盖 | 拒答率 | 平均延迟 | 回答 prompt/completion tokens | rerank prompt/completion tokens |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 政策-only 基线（正式） | 1.00 | 0.72 | 0.92 | 0.80 | 2614.94 ms | 19,519 / 2,518 | 0 / 0 |
+| 政策-only + rerank（正式） | 1.00 | **0.84** | 0.88 | 0.80 | 3778.33 ms | 19,573 / 2,862 | 18,583 / 533 |
+
+- rerank 两次运行 top-1 都是 0.84，hit@5 都是 1.00；基线三次都是 0.72 / 1.00。
+- 基线三次政策点覆盖都是 0.92；rerank 两次分别为 0.88 和 0.80。重复运行的检索结果完全一致，说明回答覆盖存在生成波动，不能只看单次结果。
+- rerank 两次都尝试了 26 个通过证据门的 case，解析或调用错误 0 次；另外 4 个硬拒答 case 不触发 rerank。
+- 首轮 A/B 延迟增加 1163 ms（+44.5%）。把回答和 rerank 的 token 相加，总模型 token 约为基线的 1.9 倍。
+- top-1 的 gold 有多个文档都相关的情况，单一 gold 命中率不等于用户答案正确率；政策点覆盖更能反映最终回答，而它没有提升。
+- 因此 `ENABLE_RERANK` 默认 false，API 需要时可通过环境变量开启；评测用 `--rerank` 开启。详见 [Week 4 rerank 实验](docs/week4-rerank.md)。
 
 ## Week 2 真实 Ollama smoke（本机）
 
@@ -264,17 +293,18 @@ cd D:\AI\deepseek\AI应用开发工程师项目\after-sales-agent
 
 ## 已知限制
 
-1. rerank、正式 120 条评测、holdout 尚未实现。
-2. 路由基于正则和关键词；意图表达较绕时可能路由不准。完整状态机仍未实现。
-3. 待确认操作是进程内内存状态；服务重启会丢失，但已确认的工单保存在 SQLite。
-4. 当前本地 Qwen 2.5 7B 的 tool calling 偶尔会漏调用工具；重要写操作已增加确认与路由提示，但还需要更系统的评测。
-5. 引用解析是启发式的：会忽略纯数字编号、支持 `doc_id:` 前缀、按章节回退；引用支持度尚未自动评测。
-6. OpenAI 兼容路径（DeepSeek/Qwen）尚未用真实 API key 验证。
-7. Streamlit 只在前端会话内保存消息；刷新页面或重启 Streamlit 会丢失聊天记录（后端 trace 仍在 `data/traces.jsonl`）。当前没有登录和多浏览器会话管理。
+1. rerank 已实现但默认关闭：LLM listwise 重排让 top-1 提升，但政策点覆盖未提升、延迟与 token 成本更高；还没有 cross-encoder 对比和 holdout 验证。
+2. 正式 120 条评测集、holdout、引用支持度 judge 尚未实现。
+3. 路由基于正则和关键词；意图表达较绕时可能路由不准。完整状态机仍未实现。
+4. 待确认操作是进程内内存状态；服务重启会丢失，但已确认的工单保存在 SQLite。
+5. 当前本地 Qwen 2.5 7B 的 tool calling 偶尔会漏调用工具；重要写操作已增加确认与路由提示，但还需要更系统的评测。
+6. 引用解析是启发式的：会忽略纯数字编号、支持 `doc_id:` 前缀、按章节回退；引用支持度尚未自动评测。
+7. OpenAI 兼容路径（DeepSeek/Qwen）尚未用真实 API key 验证。
+8. Streamlit 只在前端会话内保存消息；刷新页面或重启 Streamlit 会丢失聊天记录（后端 trace 仍在 `data/traces.jsonl`）。当前没有登录和多浏览器会话管理。
 
 ## 下一步
 
-1. 补 rerank 与 top-1 指标对比。
+1. 做更严格的重排优化和验证：cross-encoder 对比、只在不确定时触发、用 holdout 检查政策点覆盖和延迟。
 2. 完整状态机：缺订单号、缺邮箱后四位、身份验证失败、确认、取消、转人工。
 3. 把 30 条评测扩展到 120 条并建立 holdout。
 4. 开始项目二 Agent EvalOps。
@@ -284,7 +314,8 @@ cd D:\AI\deepseek\AI应用开发工程师项目\after-sales-agent
 - [Week 1 评测与失败分析](docs/week1-eval-summary.md)
 - [Week 2 总结](docs/week2-summary.md)
 - [Week 3 前端总结](docs/week3-frontend.md)
-- [学习笔记（Week 1–3）](docs/learning.md)
+- [Week 4 rerank 实验](docs/week4-rerank.md)
+- [学习笔记（Week 1–4）](docs/learning.md)
 - [演示订单手册](data/demo_orders.md)
 
 ## License

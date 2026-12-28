@@ -49,6 +49,11 @@ def run_eval(settings: Settings, limit: int | None = None, output: Path | None =
     latencies: list[float] = []
     prompt_tokens = 0
     completion_tokens = 0
+    rerank_used_cases = 0
+    rerank_error_cases = 0
+    rerank_prompt_tokens = 0
+    rerank_completion_tokens = 0
+    rerank_latencies: list[float] = []
 
     for case in cases:
         case_id = case["id"]
@@ -69,11 +74,20 @@ def run_eval(settings: Settings, limit: int | None = None, output: Path | None =
             trace = bundle.trace_store.get(response.trace_id) or {}
             retrieval = trace.get("retrieval") or {}
             hit_docs = [hit.get("doc_id") for hit in retrieval.get("hits") or []]
+            rerank = retrieval.get("rerank") or {}
             llm = trace.get("llm") or {}
             latency = float(trace.get("total_latency_ms") or 0.0)
             latencies.append(latency)
             prompt_tokens += int(llm.get("prompt_tokens") or 0)
             completion_tokens += int(llm.get("completion_tokens") or 0)
+            if rerank.get("used"):
+                rerank_used_cases += 1
+            if rerank.get("error"):
+                rerank_error_cases += 1
+            rerank_prompt_tokens += int(rerank.get("prompt_tokens") or 0)
+            rerank_completion_tokens += int(rerank.get("completion_tokens") or 0)
+            if rerank.get("latency_ms") is not None:
+                rerank_latencies.append(float(rerank["latency_ms"]))
 
             answer_norm = normalize(strip_citations(response.answer))
             missing_points = [
@@ -121,6 +135,11 @@ def run_eval(settings: Settings, limit: int | None = None, output: Path | None =
                     "llm_fallback": bool(llm.get("fallback")),
                     "llm_error": llm.get("error"),
                     "top_dense_score": retrieval.get("top_dense_score"),
+                    "rerank_used": bool(rerank.get("used")),
+                    "rerank_error": rerank.get("error"),
+                    "rerank_latency_ms": rerank.get("latency_ms"),
+                    "rerank_prompt_tokens": int(rerank.get("prompt_tokens") or 0),
+                    "rerank_completion_tokens": int(rerank.get("completion_tokens") or 0),
                 }
             )
         except Exception as exc:  # noqa: BLE001 - keep the batch running and report failures
@@ -137,6 +156,7 @@ def run_eval(settings: Settings, limit: int | None = None, output: Path | None =
         "provider": settings.llm_provider,
         "embedding_provider": settings.embedding_provider,
         "enable_tools": settings.enable_tools,
+        "enable_rerank": settings.enable_rerank,
         "dense_enabled": bundle.retriever.dense_enabled,
         "dense_error": bundle.retriever.dense_error,
         "cases": len(cases),
@@ -154,6 +174,13 @@ def run_eval(settings: Settings, limit: int | None = None, output: Path | None =
         "avg_latency_ms": round(sum(latencies) / len(latencies), 2) if latencies else None,
         "total_prompt_tokens": prompt_tokens,
         "total_completion_tokens": completion_tokens,
+        "rerank_used_cases": rerank_used_cases,
+        "rerank_error_cases": rerank_error_cases,
+        "total_rerank_prompt_tokens": rerank_prompt_tokens,
+        "total_rerank_completion_tokens": rerank_completion_tokens,
+        "avg_rerank_latency_ms": round(sum(rerank_latencies) / len(rerank_latencies), 2)
+        if rerank_latencies
+        else None,
     }
     report = {"summary": summary, "details": details}
 
@@ -177,6 +204,7 @@ def main() -> None:
     parser.add_argument("--no-llm", action="store_true", help="Use the extractive fallback.")
     parser.add_argument("--no-dense", action="store_true", help="Disable dense retrieval.")
     parser.add_argument("--no-tools", action="store_true", help="Run the policy-only baseline path.")
+    parser.add_argument("--rerank", action="store_true", help="Enable LLM listwise rerank.")
     parser.add_argument("--output", type=Path, default=None, help="Report output path.")
     args = parser.parse_args()
 
@@ -188,6 +216,8 @@ def main() -> None:
         updates["enable_dense"] = False
     if args.no_tools:
         updates["enable_tools"] = False
+    if args.rerank:
+        updates["enable_rerank"] = True
     if updates:
         settings = settings.model_copy(update=updates)
 
