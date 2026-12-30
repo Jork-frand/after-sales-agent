@@ -94,6 +94,7 @@ def test_confirm_endpoint_executes_pending_ticket(tmp_path, monkeypatch):
         assert chat.status_code == 200
         pending = chat.json()["pending_action"]
         assert pending is not None
+        assert chat.json()["state"] == "confirm_write"
 
         confirmed = client.post(
             "/agent/confirm",
@@ -107,5 +108,6 @@ def test_confirm_endpoint_executes_pending_ticket(tmp_path, monkeypatch):
         payload = confirmed.json()
         assert "TKT-" in payload["answer"]
         assert payload["pending_action"] is None
+        assert payload["state"] == "ticketed"
 
     assert Database(settings.db_path).count_tickets() == 1

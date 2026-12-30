@@ -2,7 +2,7 @@
 
 ## 项目
 
-山野装备跨境电商售后 Agent。当前为 Week 4：Week 1 政策 RAG + Week 2 订单工具 / function calling / 写操作确认 + Week 3 Streamlit 聊天页面 + Week 4 可选 LLM listwise rerank 实验（默认关闭）。后续继续做完整状态机、rerank 优化和评测平台。
+山野装备跨境电商售后 Agent。当前已完成：Week 1 政策 RAG、Week 2 订单工具 / function calling / 写操作确认、Week 3 Streamlit 聊天页面、Week 4 可选 LLM listwise rerank 实验（默认关闭）、显式会话状态机与多轮身份验证。后续继续做多轮/工具评测、rerank 优化和评测平台。
 
 ## 技术约束
 
@@ -13,6 +13,7 @@
 - 代码同时支持 OpenAI 兼容的 chat 与 embedding 接口；密钥只放 `.env`，不提交。
 - 测试禁止调用 Ollama 或真实 API；使用 fake client / fake embedder。
 - rerank 使用现有 chat client，不引入 torch/cross-encoder；默认 `ENABLE_RERANK=false`，仅作为实验开关。
+- 会话状态在 `app/agent/state.py` 与 `AfterSalesAgent` 中显式维护；不要用 LangGraph，也不要用“最近历史出现过订单号”代替意图/状态判断。
 
 ## 命令
 
@@ -49,6 +50,9 @@
 - rerank token 和延迟单独写入 `retrieval.rerank`；不要把它们混入回答模型的 token，避免重复统计。评测结论要看最终政策点覆盖，不能只看 top-1。
 - 评测答案覆盖时先去掉 `[doc_id#章节]` 引用标记，避免引用文本中的词误算为已覆盖。
 - `create_ticket` 是写操作：普通 chat 中只能生成 `pending_action`，必须由用户确认或 `/agent/confirm` 才能写库。
+- 缺订单号或邮箱后四位时，状态机应确定性追问，不调用 LLM/工具；订单/邮箱参数必须与会话上下文绑定，模型传错 `order_id`/`email_last4` 时不得执行工具。
+- 待确认状态下只接受独立的确认/取消词；类似“确认一下退货政策”的非独立消息不能执行写操作，必须清除 pending 后重新路由。
+- 身份验证失败要回到 `need_verify` 并限制重试次数；真实模型在重试时可能不愿调用工具，相关提示和回归测试不能删。
 - 通用政策问题不要走订单工具；订单/物流/工单意图才走工具循环。不要把 `订单` 这种宽泛词单独当作强工具意图。
 - 订单工具必须验证订单号 + 邮箱后四位；不得在 trace/响应中泄露完整邮箱或其他订单信息。
 - 工具返回 error 时不能编造结果；写库失败不能回复“已创建”。
@@ -60,3 +64,4 @@
 - 前端 `ui/` 只通过 `ui/api_client.py` 调后端；不要在页面里直接写数据库。UI 测试用 `streamlit.testing.v1.AppTest` + 注入 fake `_api_client`，禁止用真实 Ollama。
 - 待确认操作的确认/取消按钮只能调 `/agent/confirm`；不得在 UI 里直接调用 `create_ticket` 工具。
 - rerank 的 prompt、解析和 fallback 用 fake chat client 离线测试；不要在 pytest 里调用真实 Ollama。
+- 状态机的测试要同时覆盖“不会调用 LLM/工具的确定性追问”、上下文参数守卫、确认/取消、验证失败重试和转人工；真实 smoke 用来发现 fake LLM 掩盖的模型行为问题。

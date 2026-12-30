@@ -7,6 +7,12 @@ import uuid
 from datetime import datetime, timezone
 
 from app.agent.loop import BaselineAgent, REFUSAL_MARKERS
+from app.agent.state import (
+    ConversationContext,
+    ConversationState,
+    extract_email_last4,
+    extract_order_id,
+)
 from app.llm import LLMResult
 from app.models import ChatResponse, PendingAction
 from app.rag.retrieve import RetrievalResult
@@ -15,7 +21,7 @@ from app.tools import ToolRegistry
 TOOL_SYSTEM_PROMPT = """你是“山野装备”的跨境售后客服助手。你可以使用工具查询订单、物流、退货资格和创建工单。
 请严格遵守以下规则：
 1. 政策问题只能依据【政策资料】回答；资料为空或不足时，回答“根据现有资料无法确认”，不要凭常识编造。使用政策依据时用 [doc_id#章节] 标注引用。
-2. 只有用户明确询问某个具体订单（例如给出订单号，或说“我的订单”）时，才需要查询订单/物流/退货资格，并让用户提供订单号和邮箱后四位；缺少信息时先追问，不能猜测。纯通用政策咨询（如“签收后多久能退”“退货运费谁承担”）直接用【政策资料】回答，不要调用订单工具或索要订单信息。只有工具返回的数据才是真实订单信息，不能编造工具结果。
+2. 只有用户明确询问某个具体订单（例如给出订单号，或说“我的订单”）时，才需要查询订单/物流/退货资格，并让用户提供订单号和邮箱后四位；缺少信息时先追问，不能猜测。纯通用政策咨询（如“签收后多久能退”“退货运费谁承担”）直接用【政策资料】回答，不要调用订单工具或索要订单信息。只有工具返回的数据才是真实订单信息，不能编造工具结果。如果【会话上下文】已经给出订单号和邮箱后四位，说明用户已经提供，必须直接调用工具，不能再次索要。
 3. 当用户针对某个具体订单询问退货资格时，必须调用 check_return_eligibility，不要自行判断退货期限或例外；通用退货政策问题直接依据政策资料回答。
 4. 当用户明确要求创建工单、投诉或转人工时，必须调用 create_ticket，不要只做资格查询；即使退货资格不符合，也可以创建工单。create_ticket 是写操作，调用时系统只会生成待确认操作，不会立刻执行；不要声称已经创建工单，要请用户确认。
 5. 工具返回 ok=false 时，向用户解释原因（如身份不匹配、没有物流记录），不要编造；无法处理时转人工。
@@ -45,6 +51,24 @@ CANCEL_WORDS = {
     "不同意",
     "先不创建",
 }
+HUMAN_HANDOFF_MESSAGES = {
+    "转人工",
+    "转人工客服",
+    "人工",
+    "人工客服",
+    "人工服务",
+    "找人工",
+    "人工处理",
+    "人工坐席",
+    "转接人工",
+}
+HUMAN_HANDOFF_PREFIXES = (
+    "我要转人工",
+    "请转人工",
+    "帮我转人工",
+    "我要人工客服",
+    "请帮我转人工",
+)
 TOOL_INTENT_KEYWORDS = (
     "查订单",
     "查询订单",
@@ -66,6 +90,35 @@ TOOL_INTENT_KEYWORDS = (
     "邮箱后四位",
     "退货资格",
 )
+POLICY_TOPIC_MARKERS = (
+    "政策",
+    "规则",
+    "流程",
+    "条件",
+    "多久",
+    "怎么",
+    "如何",
+    "什么",
+)
+FOLLOW_UP_PREFIXES = (
+    "那",
+    "还有",
+    "然后",
+    "这个订单",
+    "这单",
+    "该订单",
+    "它",
+    "刚才",
+    "上面",
+)
+FOLLOW_UP_TOPICS = ("物流", "快递", "能退", "可以退", "退货资格", "保修", "工单", "进度")
+SHORT_FOLLOW_UPS = {"物流呢", "快递呢", "能退吗", "可以退吗", "保修呢", "进度呢"}
+ORDER_SCOPED_TOOLS = {
+    "get_order",
+    "get_shipment",
+    "check_return_eligibility",
+    "create_ticket",
+}
 
 
 class AfterSalesAgent(BaselineAgent):
@@ -78,6 +131,7 @@ class AfterSalesAgent(BaselineAgent):
         max_tool_steps: int = 4,
         final_top_k: int = 5,
         max_history_messages: int = 8,
+        max_verification_attempts: int = 3,
     ) -> None:
         super().__init__(
             retriever=retriever,
@@ -88,9 +142,15 @@ class AfterSalesAgent(BaselineAgent):
         )
         self.tools = tools
         self.max_tool_steps = max_tool_steps
+        self.max_verification_attempts = max_verification_attempts
         self._pending: dict[str, PendingAction] = {}
+        self._contexts: dict[str, ConversationContext] = {}
 
     def chat(self, session_id: str, message: str) -> ChatResponse:
+        ctx = self._context(session_id)
+        if session_id in self._pending:
+            ctx.state = ConversationState.CONFIRM_WRITE
+        previous_state = ctx.state
         pending = self._pending.get(session_id)
         if pending is not None:
             control = self._control(message)
@@ -103,16 +163,57 @@ class AfterSalesAgent(BaselineAgent):
                     session_id, pending.action_id, False, user_message=message
                 )
             self._pending.pop(session_id, None)
+            ctx.state = ConversationState.IDLE
+
+        if ctx.state is ConversationState.CONFIRM_WRITE:
+            ctx.state = ConversationState.IDLE
+
+        if self._is_handoff_request(message):
+            return self._handoff_response(session_id, message, previous_state)
+
+        new_order = extract_order_id(message)
+        if new_order is not None:
+            if ctx.order_id and ctx.order_id != new_order:
+                ctx.email_last4 = None
+                ctx.verification_failures = 0
+            ctx.order_id = new_order
+        new_last4 = extract_email_last4(
+            message, allow_standalone=ctx.state is ConversationState.NEED_VERIFY
+        )
+        if new_last4 is not None:
+            ctx.email_last4 = new_last4
 
         history = list(self._sessions.get(session_id, []))[-self.max_history_messages :]
         if (
             self.chat_client is None
             or self.tools is None
             or not self.tools.names()
-            or not self._looks_like_order_request(message, history)
+            or not (
+                self._looks_like_order_request(message, ctx)
+                or new_order
+                or new_last4
+            )
         ):
-            return super().chat(session_id, message)
+            ctx.state = ConversationState.IDLE
+            response = super().chat(session_id, message)
+            ctx.state = (
+                ConversationState.ESCALATED
+                if response.needs_human
+                else ConversationState.IDLE
+            )
+            response.state = ctx.state.value
+            return response
 
+        if ctx.order_id is None or ctx.email_last4 is None:
+            if ctx.order_id is None:
+                missing = ["order_id"]
+                ctx.state = ConversationState.NEED_ORDER
+            else:
+                missing = ["email_last4"]
+                ctx.state = ConversationState.NEED_VERIFY
+            return self._state_prompt(session_id, message, previous_state, missing)
+
+        ctx.state = ConversationState.DIAGNOSE
         started = time.perf_counter()
         trace_id = uuid.uuid4().hex
 
@@ -144,15 +245,25 @@ class AfterSalesAgent(BaselineAgent):
                 ),
             },
         ]
-        has_order_id = bool(re.search(r"ORD-\d{4}", message))
-        has_last4 = bool(re.search(r"(?:邮箱)?后四位[^\d]{0,8}\d{4}", message))
+        messages[-1]["content"] += (
+            "\n\n【会话上下文】当前订单号："
+            f"{ctx.order_id}，邮箱后四位：{ctx.email_last4}（均由用户在本会话提供，"
+            "可直接用于工具调用，不要再次向用户索要）。"
+        )
         if (
-            has_order_id
-            and has_last4
-            and any(word in message for word in ("工单", "投诉", "转人工"))
+            previous_state is ConversationState.NEED_VERIFY
+            and new_last4 is not None
+            and ctx.verification_failures > 0
         ):
             messages[-1]["content"] += (
-                "\n\n【路由提示】用户已给出订单号和邮箱后四位，并明确要求创建工单/投诉/转人工。"
+                "\n\n【状态机提示】用户刚刚补充了邮箱后四位，订单号和邮箱后四位现已完整。"
+                "请立即根据用户之前的诉求调用相应的只读工具"
+                "（get_order、get_shipment 或 check_return_eligibility），"
+                "不要再向用户索要订单号或邮箱后四位，也不要直接回答无法确认。"
+            )
+        if any(word in message for word in ("工单", "投诉", "转人工")):
+            messages[-1]["content"] += (
+                "\n\n【路由提示】当前会话已有订单号和邮箱后四位，用户明确要求创建工单/投诉/转人工。"
                 "请立即调用 create_ticket；不要先调用其他工具，也不要只回复文字。"
             )
 
@@ -205,6 +316,31 @@ class AfterSalesAgent(BaselineAgent):
 
             for tool_call in llm_result.tool_calls:
                 call_started = time.perf_counter()
+                arguments, guard_error = self._guard_tool_arguments(
+                    ctx, tool_call.name, tool_call.arguments
+                )
+                if guard_error is not None:
+                    tool_records.append(
+                        {
+                            "step": step,
+                            "name": tool_call.name,
+                            "arguments": tool_call.arguments,
+                            "status": "error",
+                            "result": None,
+                            "error": guard_error["error"],
+                            "message": guard_error["message"],
+                            "latency_ms": (time.perf_counter() - call_started) * 1000,
+                        }
+                    )
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tool_call.id,
+                            "name": tool_call.name,
+                            "content": json.dumps(guard_error, ensure_ascii=False),
+                        }
+                    )
+                    continue
                 if self.tools.is_write(tool_call.name):
                     if staged is not None:
                         error = {
@@ -217,7 +353,7 @@ class AfterSalesAgent(BaselineAgent):
                             {
                                 "step": step,
                                 "name": tool_call.name,
-                                "arguments": tool_call.arguments,
+                                "arguments": arguments,
                                 "status": "error",
                                 "result": None,
                                 "error": error["error"],
@@ -235,7 +371,7 @@ class AfterSalesAgent(BaselineAgent):
                         )
                         continue
 
-                    validation = self.tools.validate(tool_call.name, tool_call.arguments)
+                    validation = self.tools.validate(tool_call.name, arguments)
                     if validation["ok"]:
                         arguments = validation["data"]["arguments"]
                         staged = PendingAction(
@@ -263,7 +399,7 @@ class AfterSalesAgent(BaselineAgent):
                             {
                                 "step": step,
                                 "name": tool_call.name,
-                                "arguments": tool_call.arguments,
+                                "arguments": arguments,
                                 "status": "error",
                                 "result": None,
                                 "error": validation["error"],
@@ -281,11 +417,11 @@ class AfterSalesAgent(BaselineAgent):
                         )
                     continue
 
-                execution = self.tools.execute(tool_call.name, tool_call.arguments)
+                execution = self.tools.execute(tool_call.name, arguments)
                 record = {
                     "step": step,
                     "name": tool_call.name,
-                    "arguments": tool_call.arguments,
+                    "arguments": arguments,
                     "status": "ok" if execution["ok"] else "error",
                     "result": execution["data"] if execution["ok"] else None,
                     "error": execution["error"],
@@ -307,6 +443,25 @@ class AfterSalesAgent(BaselineAgent):
 
         llm_trace = self._aggregate_llm(llm_calls, llm_error)
         response_pending: dict | None = None
+
+        if any(record.get("status") == "ok" for record in tool_records):
+            ctx.verification_failures = 0
+        identity_failed = any(
+            record.get("error") == "identity_mismatch" for record in tool_records
+        )
+        order_missing = any(
+            record.get("error") == "order_not_found" for record in tool_records
+        )
+        verification_exhausted = False
+        if identity_failed:
+            ctx.email_last4 = None
+            ctx.verification_failures += 1
+            verification_exhausted = (
+                ctx.verification_failures >= self.max_verification_attempts
+            )
+        if order_missing:
+            ctx.order_id = None
+            ctx.email_last4 = None
 
         if staged is not None:
             answer = self._confirmation_prompt(staged)
@@ -343,6 +498,27 @@ class AfterSalesAgent(BaselineAgent):
             )
             answer = final_answer
 
+        if verification_exhausted:
+            if staged is not None:
+                self._pending.pop(session_id, None)
+                staged = None
+                response_pending = None
+            answer = "邮箱后四位连续验证失败，为保护订单安全，已转人工客服协助处理。"
+            citations = []
+            needs_human = True
+            insufficient_evidence = False
+
+        if staged is not None:
+            ctx.state = ConversationState.CONFIRM_WRITE
+        elif needs_human or not final_answer:
+            ctx.state = ConversationState.ESCALATED
+        elif order_missing:
+            ctx.state = ConversationState.NEED_ORDER
+        elif identity_failed:
+            ctx.state = ConversationState.NEED_VERIFY
+        else:
+            ctx.state = ConversationState.IDLE
+
         answer = answer.strip()
         self._remember(session_id, message, answer)
         total_latency_ms = (time.perf_counter() - started) * 1000
@@ -352,6 +528,11 @@ class AfterSalesAgent(BaselineAgent):
             "type": "tool_chat",
             "session_id": session_id,
             "message": message,
+            "dialogue_state": {
+                "previous": previous_state.value,
+                "current": ctx.state.value,
+                "verification_failures": ctx.verification_failures,
+            },
             "retrieval": self._retrieval_trace(result),
             "llm": llm_trace,
             "tool_calls": tool_records,
@@ -372,6 +553,7 @@ class AfterSalesAgent(BaselineAgent):
             pending_action=response_pending,
             trace_id=trace_id,
             insufficient_evidence=insufficient_evidence,
+            state=ctx.state.value,
         )
 
     def confirm(
@@ -385,8 +567,22 @@ class AfterSalesAgent(BaselineAgent):
         trace_id = uuid.uuid4().hex
         pending = self._pending.get(session_id)
         tool_records: list[dict] = []
+        ctx = self._contexts.get(session_id)
+        if pending is not None:
+            ctx = self._context(session_id)
+            ctx.state = ConversationState.CONFIRM_WRITE
+        previous_state = (
+            ctx.state if ctx is not None else ConversationState.IDLE
+        )
 
         if pending is None or pending.action_id != action_id:
+            if (
+                pending is None
+                and ctx is not None
+                and ctx.state is ConversationState.CONFIRM_WRITE
+            ):
+                ctx.state = ConversationState.IDLE
+            current_state = ctx.state if ctx is not None else ConversationState.IDLE
             answer = "没有找到待确认的操作，可能已处理或已过期。"
             self._remember(session_id, user_message or "确认操作", answer)
             trace = {
@@ -398,6 +594,10 @@ class AfterSalesAgent(BaselineAgent):
                     "action_id": action_id,
                     "approved": approve,
                     "error": "pending_action_not_found",
+                },
+                "dialogue_state": {
+                    "previous": previous_state.value,
+                    "current": current_state.value,
                 },
                 "tool_calls": [],
                 "pending_action": None,
@@ -413,9 +613,14 @@ class AfterSalesAgent(BaselineAgent):
                 tool_calls=[],
                 trace_id=trace_id,
                 pending_action=None,
+                state=current_state.value,
             )
 
         self._pending.pop(session_id, None)
+        if ctx is None:
+            ctx = self._context(session_id)
+        ctx.order_id = pending.arguments.get("order_id", ctx.order_id)
+        ctx.email_last4 = pending.arguments.get("email_last4", ctx.email_last4)
 
         if not approve:
             tool_records.append(
@@ -431,6 +636,7 @@ class AfterSalesAgent(BaselineAgent):
             )
             answer = "已取消该操作，没有执行任何修改。"
             needs_human = False
+            ctx.state = ConversationState.IDLE
             self._remember(session_id, user_message or "取消操作", answer)
         else:
             if self.tools is None:
@@ -463,14 +669,21 @@ class AfterSalesAgent(BaselineAgent):
                     if data.get("needs_human"):
                         answer += " 已标记需要人工客服优先处理。"
                     needs_human = bool(data.get("needs_human"))
+                    ctx.state = ConversationState.TICKETED
                 else:
                     answer = f"已确认并执行：{execution['message']}"
                     needs_human = False
+                    ctx.state = ConversationState.IDLE
+                ctx.verification_failures = 0
             else:
                 answer = (
                     f"确认操作失败：{execution['message']} 没有执行任何修改。"
                 )
                 needs_human = True
+                ctx.state = ConversationState.ESCALATED
+                if execution["error"] == "identity_mismatch":
+                    ctx.email_last4 = None
+                    ctx.verification_failures += 1
             self._remember(session_id, user_message or "确认操作", answer)
 
         trace = {
@@ -482,6 +695,11 @@ class AfterSalesAgent(BaselineAgent):
                 "action_id": action_id,
                 "approved": approve,
                 "action": pending.model_dump(),
+            },
+            "dialogue_state": {
+                "previous": previous_state.value,
+                "current": ctx.state.value,
+                "verification_failures": ctx.verification_failures,
             },
             "tool_calls": tool_records,
             "pending_action": None,
@@ -499,6 +717,131 @@ class AfterSalesAgent(BaselineAgent):
             pending_action=None,
             trace_id=trace_id,
             insufficient_evidence=False,
+            state=ctx.state.value,
+        )
+
+    def _context(self, session_id: str) -> ConversationContext:
+        if session_id not in self._contexts:
+            self._contexts[session_id] = ConversationContext()
+        return self._contexts[session_id]
+
+    def _guard_tool_arguments(
+        self,
+        ctx: ConversationContext,
+        tool_name: str,
+        arguments,
+    ) -> tuple[object, dict | None]:
+        if tool_name not in ORDER_SCOPED_TOOLS or not isinstance(arguments, dict):
+            return arguments, None
+        guarded = dict(arguments)
+        for field, expected in (
+            ("order_id", ctx.order_id),
+            ("email_last4", ctx.email_last4),
+        ):
+            provided = guarded.get(field)
+            if isinstance(provided, str):
+                provided = provided.strip()
+                if field == "order_id":
+                    provided = provided.upper()
+            if provided is not None and str(provided) != str(expected):
+                return arguments, {
+                    "ok": False,
+                    "data": None,
+                    "error": "context_mismatch",
+                    "message": "工具参数与当前会话提供的订单信息不一致，已阻止调用。",
+                }
+            guarded[field] = expected
+        return guarded, None
+
+    def _state_prompt(
+        self,
+        session_id: str,
+        message: str,
+        previous_state: ConversationState,
+        missing: list[str],
+    ) -> ChatResponse:
+        started = time.perf_counter()
+        ctx = self._context(session_id)
+        if missing and missing[0] == "order_id":
+            answer = "请提供要处理的具体订单号（例如 ORD-1001），我再继续帮您处理。"
+        else:
+            answer = (
+                f"为保护订单隐私，请提供订单 {ctx.order_id} 下单时使用的邮箱后四位。"
+            )
+        self._remember(session_id, message, answer)
+        trace_id = uuid.uuid4().hex
+        trace = {
+            "trace_id": trace_id,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "type": "state_prompt",
+            "session_id": session_id,
+            "message": message,
+            "dialogue_state": {
+                "previous": previous_state.value,
+                "current": ctx.state.value,
+                "missing": missing,
+            },
+            "tool_calls": [],
+            "pending_action": None,
+            "answer": answer,
+            "citations": [],
+            "needs_human": False,
+            "insufficient_evidence": False,
+            "total_latency_ms": (time.perf_counter() - started) * 1000,
+        }
+        self.trace_store.append(trace)
+        return ChatResponse(
+            answer=answer,
+            tool_calls=[],
+            pending_action=None,
+            trace_id=trace_id,
+            state=ctx.state.value,
+        )
+
+    def _is_handoff_request(self, message: str) -> bool:
+        normalized = re.sub(r"[\s，。.!！?？]", "", message.strip().lower())
+        return normalized in HUMAN_HANDOFF_MESSAGES or any(
+            normalized.startswith(prefix) for prefix in HUMAN_HANDOFF_PREFIXES
+        )
+
+    def _handoff_response(
+        self,
+        session_id: str,
+        message: str,
+        previous_state: ConversationState,
+    ) -> ChatResponse:
+        started = time.perf_counter()
+        ctx = self._context(session_id)
+        ctx.state = ConversationState.ESCALATED
+        answer = "好的，已为您转接人工客服。请稍等，人工客服会继续处理您的问题。"
+        self._remember(session_id, message, answer)
+        trace_id = uuid.uuid4().hex
+        trace = {
+            "trace_id": trace_id,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "type": "handoff",
+            "session_id": session_id,
+            "message": message,
+            "dialogue_state": {
+                "previous": previous_state.value,
+                "current": ctx.state.value,
+            },
+            "tool_calls": [],
+            "pending_action": None,
+            "answer": answer,
+            "citations": [],
+            "needs_human": True,
+            "insufficient_evidence": False,
+            "total_latency_ms": (time.perf_counter() - started) * 1000,
+        }
+        self.trace_store.append(trace)
+        return ChatResponse(
+            answer=answer,
+            tool_calls=[],
+            needs_human=True,
+            pending_action=None,
+            trace_id=trace_id,
+            state=ctx.state.value,
         )
 
     def _control(self, message: str) -> str | None:
@@ -509,13 +852,23 @@ class AfterSalesAgent(BaselineAgent):
             return "cancel"
         return None
 
-    def _looks_like_order_request(self, message: str, history: list[dict]) -> bool:
-        if re.search(r"ORD-\d{4}", message):
+    def _looks_like_order_request(
+        self, message: str, context: ConversationContext
+    ) -> bool:
+        if re.search(r"ORD-\d{4}", message, re.IGNORECASE):
             return True
         if any(keyword in message for keyword in TOOL_INTENT_KEYWORDS):
             return True
-        recent = " ".join(str(item.get("content", "")) for item in history[-4:])
-        return bool(re.search(r"ORD-\d{4}", recent))
+        if not (context.order_id and context.email_last4):
+            return False
+        if any(marker in message for marker in POLICY_TOPIC_MARKERS):
+            return False
+        normalized = re.sub(r"[\s，。.!！?？]", "", message)
+        if normalized in SHORT_FOLLOW_UPS:
+            return True
+        return any(
+            normalized.startswith(prefix) for prefix in FOLLOW_UP_PREFIXES
+        ) and any(topic in message for topic in FOLLOW_UP_TOPICS)
 
     def _action_summary(self, tool_name: str, arguments: dict) -> str:
         if tool_name == "create_ticket":

@@ -35,6 +35,7 @@ class ChatResponse(BaseModel):
     pending_action: dict | None = None
     trace_id: str
     insufficient_evidence: bool = False
+    state: str = "idle"
 
 
 class PendingAction(BaseModel):
