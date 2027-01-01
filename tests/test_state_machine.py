@@ -99,7 +99,7 @@ def ticket_tool_call(order_id="ORD-1001", last4="1234"):
     )
 
 
-def test_extract_order_id_is_case_insensitive_and_last_mention_wins():
+def test_extract_order_id_prefers_first_unless_explicit_correction():
     assert extract_order_id("先看 ord-1001，不对，是 ORD-1002。") == "ORD-1002"
     assert extract_order_id("查一下订单") is None
 
@@ -406,3 +406,24 @@ def test_identity_retry_prompt_forces_model_to_continue_tool_task(tmp_path):
     second = agent.chat("retry-hint", "1234")
     assert second.state == "idle"
     assert second.tool_calls[0]["status"] == "ok"
+
+
+def test_multiple_order_ids_without_correction_keep_primary_order():
+    text = "帮我查订单 ORD-1001，另外把订单 ORD-1002 的详情也告诉我。"
+    assert extract_order_id(text) == "ORD-1001"
+
+
+def test_context_follow_up_prompt_urges_logistics_tool(tmp_path):
+    agent, _, client, _ = make_agent(
+        tmp_path,
+        LLMResult(content="", tool_calls=[order_tool_call()]),
+        LLMResult(content="订单 ORD-1001 是防风冲锋衣。"),
+        LLMResult(content="", tool_calls=[order_tool_call(name="get_shipment")]),
+        LLMResult(content="订单 ORD-1001 的物流运输中。"),
+    )
+    agent.chat("follow-up-hint", "帮我查订单 ORD-1001，邮箱后四位 1234。")
+    agent.chat("follow-up-hint", "那物流呢")
+
+    prompt = client.calls[2]["messages"][-1]["content"]
+    assert "【上下文续问】" in prompt
+    assert "get_shipment" in prompt

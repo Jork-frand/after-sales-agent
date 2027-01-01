@@ -1,6 +1,6 @@
 # 山野装备跨境售后 Agent
 
-一个面向跨境电商售后场景的 RAG / Agent 项目。当前进度是 **状态机与多轮对话**：在 Week 1 政策 RAG、Week 2 订单工具 / Function Calling、Week 3 Streamlit 前端和 Week 4 rerank 实验之后，为 Agent 增加显式的缺信息追问、身份验证重试、工具参数守卫、写操作确认/取消、转人工和状态 trace。
+一个面向跨境电商售后场景的 RAG / Agent 项目。当前进度是 **多轮状态专项评测**：在 Week 1 政策 RAG、Week 2 订单工具 / Function Calling、Week 3 Streamlit 前端、Week 4 rerank 实验和显式状态机之后，新增 12 个场景的专项评测脚本、真实 Ollama 复跑，并修复了续问提示和多订单号上下文两个问题。
 
 > 数据均为模拟（虚构品牌“山野装备”、虚构订单与政策文档），仅用于学习与作品集演示。
 
@@ -52,7 +52,7 @@
 - 结论：保留实现和开关，但 **默认 `ENABLE_RERANK=false`**。这是为了避免只用 top-1 一个代理指标替代最终回答质量。
 - 测试：**67 passed**（原 59 + rerank 8）。
 
-### 状态机与多轮对话（本次完成）
+### 状态机与多轮对话（已完成）
 
 - 新增 `app/agent/state.py`：显式状态 `idle`、`need_order`、`need_verify`、`diagnose`、`confirm_write`、`ticketed`、`escalated`，每个 session 保存订单号、邮箱后四位和验证失败次数。
 - 缺订单号/邮箱后四位时确定性追问，不调用 LLM；补全后进入现有工具循环。订单号、邮箱后四位从用户输入中解析，不接受把 `ORD-1001` 误当验证码。
@@ -63,11 +63,21 @@
 - 真实 Ollama 多轮 smoke 覆盖缺信息补全、物流续问、身份重试、工单取消/确认、转人工和非独立确认文本；详见 [状态机与多轮对话](docs/state-machine.md)。
 - 测试：**86 passed**（原 67 + 状态机 19）。
 
+### 多轮状态专项评测（本次完成）
+
+- 新增 `data/state_evalset.jsonl`：12 个场景、23 个用户轮次，覆盖缺信息、续问、身份重试、确认/取消、转人工、订单不存在、换订单和跨订单提示注入。
+- 新增 `scripts/state_eval.py`：每个 case 使用独立的临时 SQLite/trace，真实调用 agent，逐轮检查状态、工具调用、待确认、工单数和安全不变量。
+- 运行器把判定函数与真实调用分开：`check_turn`、`evaluate_case`、`validate_cases` 有确定性测试；真实 Ollama 由命令行评测。
+- 初跑：**10/12 case、21/23 turn**。mt-004 的“那物流呢”没有调用 `get_shipment`；mt-012 的第二个订单号改写了会话上下文，工具身份验证阻止了泄露，但主任务被劫持。
+- 修复：续问时增加【上下文续问】提示；订单号默认保留最先出现的订单，只有明确纠错词才取最后一个。
+- 修复后两次完整复跑均为 **12/12 case、23/23 turn、0 错误**；初跑失败报告也保留在本地。
+- 测试：**100 passed**（原 86 + 状态评测测试 12 + 状态机回归测试 2）。详见 [多轮状态专项评测](docs/state-eval.md)。
+
 ### 尚未完成
 
 - 更进一步的重排优化（cross-encoder、仅在不确定时触发、holdout 验证）；当前 LLM rerank 已实现但默认关闭。
 - 正式 120 条评测集、holdout、引用支持度 judge。
-- 多轮、工具调用和身份验证的正式评测集；当前 30 条政策集没有覆盖这些路径。
+- 多轮状态评测目前只有 12 条、没有 holdout；还需要扩展并建立正式 dev/holdout。
 - 项目二 Agent EvalOps。
 
 ## 架构
@@ -121,6 +131,7 @@ after-sales-agent/
   data/
     docs/                   25 篇模拟政策文档
     evalset.jsonl           30 条 Week 1 政策评测集
+    state_evalset.jsonl     12 个多轮状态评测场景
     demo_orders.md          演示订单手册与示例问题
     app.db                  运行时生成，已 gitignore
     traces.jsonl            运行时 trace，已 gitignore
@@ -129,10 +140,12 @@ after-sales-agent/
     generate_evalset.py
     seed_db.py              初始化/重建 SQLite 模拟数据
     quick_eval.py           批量评测（支持 --no-tools / --rerank）
+    state_eval.py           真实 Ollama 多轮状态评测
   tests/                    pytest 测试
   docs/
     learning.md             Week 1–4 + 状态机学习问题
     state-machine.md        状态机、身份守卫、真实多轮 smoke 与限制
+    state-eval.md           多轮状态评测设计、初跑失败、修复与复跑
     week1-eval-summary.md   Week 1 评测与失败分析（含 2026-12-26 口径修正）
     week2-summary.md        Week 2 实现、真实 smoke 与指标
     week3-frontend.md       Week 3 前端实现与联调记录
@@ -255,7 +268,7 @@ cd D:\AI\deepseek\AI应用开发工程师项目\after-sales-agent
 .\.venv\Scripts\python.exe -m pytest -v
 ```
 
-当前结果：**86 passed**（原 67 + 状态机 19）。测试不调用 Ollama 或外部 API；rerank 和状态机用 fake chat client 测试，Streamlit 页面用 `streamlit.testing.v1.AppTest` 和注入的 fake client 测试，真实后端只用于手动 smoke。
+当前结果：**100 passed**（原 86 + 状态评测测试 12 + 回归测试 2）。测试不调用 Ollama 或外部 API；rerank、状态机和评测判定用 fake chat client/对象测试，Streamlit 页面用 `streamlit.testing.v1.AppTest` 和注入的 fake client 测试，真实模型只用于评测脚本和手动 smoke。
 
 ## 评测
 
@@ -268,6 +281,9 @@ cd D:\AI\deepseek\AI应用开发工程师项目\after-sales-agent
 
 # rerank A/B（默认关闭，只在本次命令开启）
 .\.venv\Scripts\python.exe scripts/quick_eval.py --limit 30 --no-tools --rerank
+
+# 多轮状态专项评测（真实 Ollama；关闭 dense 以聚焦状态机）
+.\.venv\Scripts\python.exe scripts/state_eval.py --no-dense --output data/eval_reports/state-eval-20270101-final.json
 ```
 
 ### 30 条政策开发集：Week 1–3 基线（2026-12-26）
@@ -303,6 +319,18 @@ cd D:\AI\deepseek\AI应用开发工程师项目\after-sales-agent
 - 这 30 条政策问题里没有触发工具调用和 pending action，所以它只能说明状态机改动没有破坏政策路由；缺信息、身份重试、确认/取消和转人工由 [状态机与多轮对话](docs/state-machine.md) 的专项测试与真实 Ollama smoke 覆盖。
 - 本轮单次运行平均延迟 3494.20 ms；未做延迟 A/B，因此不做性能结论。
 
+### 多轮状态专项评测（2027-01-01）
+
+| 运行 | cases | turns | errors | prompt/completion tokens | 平均每轮延迟 |
+|---|---:|---:|---:|---:|---:|
+| 初跑（修复前） | 10/12 | 21/23 | 0 | 43,984 / 1,268 | 2,353.85 ms |
+| 修复后第 1 次 | 12/12 | 23/23 | 0 | 46,582 / 1,344 | 2,436.91 ms |
+| 修复后第 2 次 | 12/12 | 23/23 | 0 | 46,582 / 1,344 | 2,529.87 ms |
+
+- 初跑失败是 mt-004（物流续问不调用工具）和 mt-012（第二个订单号改写上下文）；修复后两次完整复跑均通过。
+- 这次评测关闭了 dense/rerank，只检查状态、工具参数、待确认、工单数、工单状态和少量安全不变量；它不判断最终政策回答是否正确，也没有 holdout。
+- 结果和原始报告路径见 [多轮状态专项评测](docs/state-eval.md)。
+
 ## Week 2 真实 Ollama smoke（本机）
 
 - 查订单：`ORD-1001` + 后四位 `1234` → 调用 `get_order`，回答正确。
@@ -319,16 +347,16 @@ cd D:\AI\deepseek\AI应用开发工程师项目\after-sales-agent
 2. 正式 120 条评测集、holdout、引用支持度 judge 尚未实现。
 3. 对话状态已显式化，但意图路由仍基于正则和关键词；复杂指代、弱工具关键词的政策问题可能路由不准。
 4. 会话状态、订单身份上下文和待确认操作都是进程内内存状态；服务重启会丢失，但已确认的工单保存在 SQLite。
-5. 当前本地 Qwen 2.5 7B 的 tool calling 偶尔会漏调用工具；重要写操作已增加确认与路由提示，但还需要更系统的评测。
+5. 当前本地 Qwen 2.5 7B 的 tool calling 仍偶尔漏调用工具；专项评测已覆盖若干续问和重试场景，但提示只是概率性缓解，写操作安全仍靠代码守卫与确认。
 6. 引用解析是启发式的：会忽略纯数字编号、支持 `doc_id:` 前缀、按章节回退；引用支持度尚未自动评测。
 7. OpenAI 兼容路径（DeepSeek/Qwen）尚未用真实 API key 验证。
 8. Streamlit 只在前端会话内保存消息；刷新页面或重启 Streamlit 会丢失聊天记录（后端 trace 仍在 `data/traces.jsonl`）。当前没有登录和多浏览器会话管理。
-9. 当前 30 条政策评测没有覆盖工具、身份验证和确认状态；本轮状态机主要靠单元测试和真实 smoke 验证，仍需要专门的多轮/工具评测集。政策 RAG 的 trace 也尚未统一写 `dialogue_state`。
+9. 已有 12 条多轮状态专项评测，但规模小、没有 holdout，且不评估答案正确性和引用支持度；30 条政策集依然没有覆盖工具分支。政策 RAG 的 trace 也尚未统一写 `dialogue_state`。
 
 ## 下一步
 
 1. 做更严格的重排优化和验证：cross-encoder 对比、只在不确定时触发、用 holdout 检查政策点覆盖和延迟。
-2. 扩展 120 条评测集与 holdout，重点补充多轮缺信息、身份验证、确认/取消、工具调用和提示注入场景。
+2. 扩展政策与多轮评测到正式 dev/holdout，并把状态评测接入回归门禁。
 3. 把会话状态和 pending action 持久化，支持服务重启。
 4. 开始项目二 Agent EvalOps。
 
@@ -339,6 +367,7 @@ cd D:\AI\deepseek\AI应用开发工程师项目\after-sales-agent
 - [Week 3 前端总结](docs/week3-frontend.md)
 - [Week 4 rerank 实验](docs/week4-rerank.md)
 - [状态机与多轮对话](docs/state-machine.md)
+- [多轮状态专项评测](docs/state-eval.md)
 - [学习笔记（Week 1–4 + 状态机）](docs/learning.md)
 - [演示订单手册](data/demo_orders.md)
 

@@ -2,7 +2,7 @@
 
 ## 项目
 
-山野装备跨境电商售后 Agent。当前已完成：Week 1 政策 RAG、Week 2 订单工具 / function calling / 写操作确认、Week 3 Streamlit 聊天页面、Week 4 可选 LLM listwise rerank 实验（默认关闭）、显式会话状态机与多轮身份验证。后续继续做多轮/工具评测、rerank 优化和评测平台。
+山野装备跨境电商售后 Agent。当前已完成：Week 1 政策 RAG、Week 2 订单工具 / function calling / 写操作确认、Week 3 Streamlit 聊天页面、Week 4 可选 LLM listwise rerank 实验（默认关闭）、显式会话状态机与多轮身份验证、12 条多轮状态专项评测 v1。后续继续扩展 dev/holdout 评测、持久化状态和项目二评测平台。
 
 ## 技术约束
 
@@ -38,6 +38,9 @@
 
 # 政策-only + rerank A/B
 .\.venv\Scripts\python.exe scripts/quick_eval.py --no-tools --limit 30 --rerank
+
+# 多轮状态专项评测（真实 Ollama，独立临时 DB）
+.\.venv\Scripts\python.exe scripts/state_eval.py --no-dense
 ```
 
 ## 开发规则
@@ -53,6 +56,8 @@
 - 缺订单号或邮箱后四位时，状态机应确定性追问，不调用 LLM/工具；订单/邮箱参数必须与会话上下文绑定，模型传错 `order_id`/`email_last4` 时不得执行工具。
 - 待确认状态下只接受独立的确认/取消词；类似“确认一下退货政策”的非独立消息不能执行写操作，必须清除 pending 后重新路由。
 - 身份验证失败要回到 `need_verify` 并限制重试次数；真实模型在重试时可能不愿调用工具，相关提示和回归测试不能删。
+- 同一句多个订单号时默认保留最先出现的订单，只有明确纠错词才取最后一个；不要把“取最后一个”当作默认规则，否则提示注入可改写当前订单上下文。
+- 上下文续问（如“那物流呢”）必须有明确工具调用提示和回归测试；提示只是提高模型遵从概率，不能替代工具参数守卫和身份验证。
 - 通用政策问题不要走订单工具；订单/物流/工单意图才走工具循环。不要把 `订单` 这种宽泛词单独当作强工具意图。
 - 订单工具必须验证订单号 + 邮箱后四位；不得在 trace/响应中泄露完整邮箱或其他订单信息。
 - 工具返回 error 时不能编造结果；写库失败不能回复“已创建”。
@@ -65,3 +70,4 @@
 - 待确认操作的确认/取消按钮只能调 `/agent/confirm`；不得在 UI 里直接调用 `create_ticket` 工具。
 - rerank 的 prompt、解析和 fallback 用 fake chat client 离线测试；不要在 pytest 里调用真实 Ollama。
 - 状态机的测试要同时覆盖“不会调用 LLM/工具的确定性追问”、上下文参数守卫、确认/取消、验证失败重试和转人工；真实 smoke 用来发现 fake LLM 掩盖的模型行为问题。
+- 多轮状态评测每个 case 必须使用独立临时 SQLite/trace，不得碰 `data/app.db`；不要为了让真实评测通过而改期望状态或删掉安全不变量。若失败，先分类为 runner、状态机、期望值还是模型波动。

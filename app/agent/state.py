@@ -32,13 +32,20 @@ class ConversationContext:
 
 
 _ORDER_ID_RE = re.compile(r"ORD-\d{4}", re.IGNORECASE)
+_ORDER_CORRECTION_RE = re.compile(
+    r"不对|错了|(?<!是)不是|改成|改为|换成|应该是|其实是|更正|我说的是"
+)
 _LABELED_LAST4_RE = re.compile(r"(?:后四位|尾号)[^0-9]{0,12}(\d{4})")
 _STANDALONE_LAST4_RE = re.compile(r"^\s*(\d{4})\s*[。.!！?？]?\s*$")
 
 
 def extract_order_id(text: str) -> str | None:
     matches = _ORDER_ID_RE.findall(text)
-    return matches[-1].upper() if matches else None
+    if not matches:
+        return None
+    if len(matches) > 1 and _ORDER_CORRECTION_RE.search(text):
+        return matches[-1].upper()
+    return matches[0].upper()
 
 
 def extract_email_last4(text: str, *, allow_standalone: bool = False) -> str | None:

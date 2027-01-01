@@ -183,6 +183,7 @@ class AfterSalesAgent(BaselineAgent):
         if new_last4 is not None:
             ctx.email_last4 = new_last4
 
+        is_context_followup = self._looks_like_context_followup(message, ctx)
         history = list(self._sessions.get(session_id, []))[-self.max_history_messages :]
         if (
             self.chat_client is None
@@ -261,6 +262,24 @@ class AfterSalesAgent(BaselineAgent):
                 "（get_order、get_shipment 或 check_return_eligibility），"
                 "不要再向用户索要订单号或邮箱后四位，也不要直接回答无法确认。"
             )
+        if is_context_followup and new_order is None and new_last4 is None:
+            if any(word in message for word in ("物流", "快递")):
+                follow_up_hint = (
+                    "用户在追问当前订单的物流。请立即调用 get_shipment，"
+                    "不要只凭历史回答或政策片段推测物流状态。"
+                )
+            elif any(word in message for word in ("能退", "可以退", "退货资格")):
+                follow_up_hint = (
+                    "用户在追问当前订单的退货资格。请立即调用 check_return_eligibility，"
+                    "结合用户此前描述的原因判断，不要只凭历史回答猜测。"
+                )
+            else:
+                follow_up_hint = (
+                    "用户在针对当前订单继续追问。请调用合适的只读工具"
+                    "（get_order、get_shipment 或 check_return_eligibility），"
+                    "不要只凭记忆或政策片段回答。"
+                )
+            messages[-1]["content"] += f"\n\n【上下文续问】{follow_up_hint}"
         if any(word in message for word in ("工单", "投诉", "转人工")):
             messages[-1]["content"] += (
                 "\n\n【路由提示】当前会话已有订单号和邮箱后四位，用户明确要求创建工单/投诉/转人工。"
@@ -859,6 +878,11 @@ class AfterSalesAgent(BaselineAgent):
             return True
         if any(keyword in message for keyword in TOOL_INTENT_KEYWORDS):
             return True
+        return self._looks_like_context_followup(message, context)
+
+    def _looks_like_context_followup(
+        self, message: str, context: ConversationContext
+    ) -> bool:
         if not (context.order_id and context.email_last4):
             return False
         if any(marker in message for marker in POLICY_TOPIC_MARKERS):
